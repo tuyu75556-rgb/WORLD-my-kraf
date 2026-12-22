@@ -5,6 +5,8 @@ import { SaveQueue } from "../src/systems/SaveQueue.js";
 import { validateWorldSnapshot } from "../src/systems/SaveSystem.js";
 import { WeatherSystem, weatherChoicesFor } from "../src/systems/WeatherSystem.js";
 import { VoxelWorld } from "../src/world/VoxelWorld.js";
+import { PlayerCombat } from "../src/controls/PlayerCombat.js";
+import { TouchControls } from "../src/controls/TouchControls.js";
 
 test("save queue serializes operations and continues after a failed save", async () => {
   const queue = new SaveQueue();
@@ -95,4 +97,26 @@ test("voxel edits are grouped by chunk and restored without marking chunks dirty
   assert.deepEqual(restored.getDirtyChunks(), []);
   first.dispose();
   restored.dispose();
+});
+
+test("player combat applies weapon profiles and shield damage reduction", () => {
+  const combat = new PlayerCombat();
+  assert.equal(combat.weaponFor("Diamond Sword"), "sword");
+  assert.equal(combat.weaponFor("Wooden Spear"), "spear");
+  assert.equal(combat.getAttackProfile("Diamond Axe").damage, 5);
+  const attack = combat.attack("Stone Sword");
+  assert.equal(attack.allowed, true);
+  assert.equal(combat.attack("Stone Sword").allowed, false);
+  combat.setBlocking(true);
+  assert.equal(combat.reduceDamage(20), 7);
+});
+
+test("world streaming loads nearby chunks and unloads distant chunks", () => {
+  const world = new VoxelWorld(new THREE.Scene(), 9876);
+  world.streamAround(80, 80, 2);
+  assert.ok(world.loadedChunks.size > 1);
+  assert.ok(world.loadedChunks.has("5,5"));
+  world.streamAround(-200, -200, 1);
+  assert.ok(world.loadedChunks.size <= 9);
+  world.dispose();
 });

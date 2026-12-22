@@ -5,6 +5,8 @@ import { SaveSystem } from "./systems/SaveSystem.js";
 import { WEATHER, WeatherSystem } from "./systems/WeatherSystem.js";
 import { VoxelWorld } from "./world/VoxelWorld.js";
 import { renderWorldList } from "./ui/WorldManagementUI.js";
+import { TouchControls } from "./controls/TouchControls.js";
+import { PlayerCombat } from "./controls/PlayerCombat.js";
 import "./ui/styles.css";
 
 const worldElement = document.querySelector("#world");
@@ -109,7 +111,7 @@ function startGame(snapshot, chunks) {
   pauseElement.classList.add("hidden");
   hudElement.classList.remove("hidden");
   game.renderHud();
-  game.renderer.domElement.requestPointerLock?.();
+  if (!matchMedia("(pointer: coarse)").matches) game.renderer.domElement.requestPointerLock?.();
 }
 
 class Game {
@@ -124,7 +126,12 @@ class Game {
     this.inventory = { ...this.player.inventory };
     this.hotbar = [...this.player.hotbar];
     this.selectedItem = this.player.selectedItem ?? this.hotbar[0] ?? "grass";
-    this.settings = { ...settings, ...snapshot.configuration?.weatherSettings };
+    this.settings = {
+      ...settings,
+      ...snapshot.configuration?.weatherSettings,
+      graphicsQuality: snapshot.configuration?.graphicsQuality ?? "medium",
+      renderDistance: snapshot.configuration?.renderDistance,
+    };
     this.velocityY = 0;
     this.keys = new Set();
     this.pointerLocked = false;
@@ -150,6 +157,19 @@ class Game {
     this.scene.add(this.sun);
     this.world = new VoxelWorld(this.scene, snapshot.seed);
     this.world.restoreChunks(savedChunks);
+    this.world.streamAround(this.player.position[0], this.player.position[2], this.getRenderRadius());
+    this.touchMove = { x: 0, y: 0 };
+    this.touchControls = new TouchControls(
+      (move) => { this.touchMove = move; },
+      (dx, dy) => {
+        this.yaw -= dx;
+        this.pitch = Math.max(-1.52, Math.min(1.52, this.pitch - dy));
+      },
+      (action, held) => this.handleTouchAction(action, held),
+    );
+    if (snapshot.configuration?.controlSettings) this.touchControls.saveSettings(snapshot.configuration.controlSettings);
+    this.touchControls.mount(worldElement);
+    this.combat = new PlayerCombat();
     this.weather = new WeatherSystem(snapshot.weather);
     this.weather.setBiome(this.world.biomeAt(this.player.position[0], this.player.position[2]));
     this.camera.position.set(...this.player.position);
@@ -250,6 +270,10 @@ class Game {
     if (this.keys.has("KeyW")) movement.add(forward);
     if (this.keys.has("KeyS")) movement.sub(forward);
     if (this.keys.has("KeyD")) movement.add(right);
+    if (this.touchMove.y > 0.12) movement.add(forward.clone().multiplyScalar(this.touchMove.y));
+    if (this.touchMove.y < -0.12) movement.add(forward.clone().multiplyScalar(this.touchMove.y));
+    if (this.touchMove.x > 0.12) movement.add(right.clone().multiplyScalar(this.touchMove.x));
+    if (this.touchMove.x < -0.12) movement.add(right.clone().multiplyScalar(this.touchMove.x));
     if (this.keys.has("KeyA")) movement.sub(right);
     if (movement.lengthSq()) {
       movement.normalize().multiplyScalar(speed);
@@ -263,6 +287,7 @@ class Game {
     if (this.player.position[1] === floor) this.velocityY = 0;
     this.camera.position.set(this.player.position[0], this.player.position[1], this.player.position[2]);
     this.camera.rotation.set(this.pitch, this.yaw, 0);
+    this.world.streamAround(this.player.position[0], this.player.position[2], this.getRenderRadius());
     if (Math.hypot(this.player.position[0] - this.lastCheckpoint[0], this.player.position[2] - this.lastCheckpoint[2]) > 8) {
       this.lastCheckpoint = [...this.player.position];
       this.markDirty();
@@ -298,6 +323,79 @@ class Game {
       this.scheduleSave();
       this.renderHud();
     }
+  }
+
+  getRenderRadius() {
+    const quality = this.settings.graphicsQuality ?? "medium";
+    if (Number.isFinite(this.settings.renderDistance)) return this.settings.renderDistance;
+    const base = matchMedia("(pointer: coarse)").matches ? 2 : 3;
+    return quality === "low" ? 1 : quality === "high" ? base + 1 : base;
+  }
+
+  handleTouchAction(action, held) {
+    if (action === "jump" && held) {
+      const floor = this.world.terrainAt(this.player.position[0], this.player.position[2]) + 1.72;
+      if (this.player.position[1] <= floor + 0.03) this.velocityY = 6.2;
+      return;
+    }
+    if (action === "shield") {
+      this.combat.setBlocking(held);
+      showToast(held ? "กางโล่ป้องกัน" : "ยกเลิกการป้องกัน");
+      return;
+    }
+    if (!held) return;
+    if (action === "attack") this.attack();
+    if (action === "interact") this.interactNearby();
+  }
+
+  attack() {
+    const result = this.combat.attack(this.selectedItem);
+    if (!result.allowed) {
+      showToast(result.reason);
+      return;
+    }
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+    this.raycaster.far = result.profile.range;
+    const hit = this.raycaster.intersectObjects(this.world.blockMeshes, false)[0];
+    if (!hit) {
+      showToast("ไม่ได้โจมตีเป้าหมาย");
+      return;
+    }
+    const block = hit.object.userData.blocks[hit.instanceId];
+    if (block.type === "bedrock") return;
+    if (this.combat.weaponFor(this.selectedItem) === "hand") {
+      showToast("ใช้ปุ่มโจมตีถือว่าออกแรงเตรียมต่อสู้");
+      return;
+    }
+    if (["oak_log", "leaves", "stone", "dirt", "grass"].includes(block.type)) {
+      this.world.changeBlock(block.x, block.y, block.z, "air");
+      this.inventory[block.type] = (this.inventory[block.type] ?? 0) + 1;
+      this.markDirty();
+      this.scheduleSave();
+      this.renderHud();
+      showToast(`โจมตีสำเร็จ · ความเสียหาย ${result.profile.damage}`);
+    }
+  }
+
+  interactNearby() {
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+    this.raycaster.far = 5;
+    const hit = this.raycaster.intersectObjects(this.world.blockMeshes, false)[0];
+    if (!hit) {
+      showToast("ไม่พบสิ่งที่โต้ตอบได้");
+      return;
+    }
+    const block = hit.object.userData.blocks[hit.instanceId];
+    if (["oak_log", "oak_planks", "oak_leaves"].includes(block.type) || block.type === "leaves") {
+      showToast("เก็บวัสดุใกล้ตัว");
+      this.inventory[block.type] = (this.inventory[block.type] ?? 0) + 1;
+      this.world.changeBlock(block.x, block.y, block.z, "air");
+      this.markDirty();
+      this.scheduleSave();
+      this.renderHud();
+      return;
+    }
+    showToast("โต้ตอบบล็อกเรียบร้อย");
   }
 
   updateWeather(delta) {
@@ -360,9 +458,12 @@ class Game {
     this.worldData.configuration = {
       ...this.worldData.configuration,
       weatherSettings: { ...this.settings },
+      controlSettings: { ...this.touchControls.settings },
+      graphicsQuality: this.settings.graphicsQuality ?? "medium",
+      renderDistance: this.settings.renderDistance ?? this.getRenderRadius(),
     };
     this.worldData.totalPlaytime = this.playtime;
-    this.worldData.generatedChunks = ["-1,-1", "-1,0", "0,-1", "0,0"];
+    this.worldData.generatedChunks = [...this.world.loadedChunks.keys()];
     return this.worldData;
   }
 
@@ -396,7 +497,7 @@ class Game {
       <div class="slot ${item === this.selectedItem ? "active" : ""}">${item}<small>${this.inventory[item] ?? 0}</small></div>`).join("");
     this.hudElement.innerHTML = `
       <div class="hud-top"><strong>${escapeHtml(this.worldData.name)}</strong>
-        <span>${biomeNames[biome]} · ${this.weather.visual.label} · วันที่ ${Math.floor(this.worldTime / 86400) + 1}</span></div>
+        <span>หัวใจ 20 · หิว 20 · เกราะ 0 · ${biomeNames[biome]} · ${this.weather.visual.label} · วันที่ ${Math.floor(this.worldTime / 86400) + 1}</span></div>
       <div class="crosshair"></div><div class="hotbar">${slots}</div>
       <div class="controls-hint">WASD เดิน · คลิกซ้ายขุด · คลิกขวาวาง · Esc พัก</div>`;
   }
@@ -454,6 +555,17 @@ class Game {
         <label class="checkbox-row">หมอก<input type="checkbox" data-setting="fogEnabled" ${this.settings.fogEnabled ? "checked" : ""}></label>
         <label class="checkbox-row">ลมและพืชไหว<input type="checkbox" data-setting="windEnabled" ${this.settings.windEnabled ? "checked" : ""}></label>
         ${this.worldData.gameMode === "creative" ? `<label>ควบคุมอากาศ (โหมดสร้างสรรค์)<select data-weather-control><option value="">เลือกอากาศ</option>${Object.entries(WEATHER).map(([id, weather]) => `<option value="${id}">${weather.label}</option>`).join("")}</select></label>` : ""}
+        <h3>ตั้งค่าการควบคุมมือถือ</h3>
+        <div class="settings-list">
+          <label class="checkbox-row">เปิดปุ่มควบคุมบนหน้าจอ<input type="checkbox" id="touch-enabled" ${this.touchControls.settings.enabled ? "checked" : ""}></label>
+          <label>ความไวกล้อง<input type="range" id="touch-camera" min="0.0008" max="0.005" step="0.0002" value="${this.touchControls.settings.cameraSensitivity}"></label>
+          <label>ความไวจอยสติ๊ก<input type="range" id="touch-movement" min="0.5" max="1.5" step="0.1" value="${this.touchControls.settings.joystickSensitivity}"></label>
+          <label>ขนาดปุ่ม<input type="range" id="touch-size" min="48" max="88" step="4" value="${this.touchControls.settings.buttonSize}"></label>
+          <label>ความโปร่งใสปุ่ม<input type="range" id="touch-opacity" min="0.35" max="1" step="0.05" value="${this.touchControls.settings.buttonOpacity}"></label>
+          <label>คุณภาพกราฟิก<select id="graphics-quality"><option value="low">ต่ำ</option><option value="medium">ปานกลาง</option><option value="high">สูง</option><option value="ultra">สุดยอด</option></select></label>
+          <label>ระยะการมองเห็น<select id="render-distance"><option value="1">ใกล้</option><option value="2">ปานกลาง</option><option value="3">ไกล</option></select></label>
+          <button type="button" id="touch-reset" class="secondary">คืนค่าการควบคุมเริ่มต้น</button>
+        </div>
       </div>`;
     area.querySelector('[data-setting="weatherQuality"]').value = this.settings.weatherQuality;
     area.querySelectorAll("[data-setting]").forEach((control) => {
@@ -473,6 +585,30 @@ class Game {
         showError(error);
       }
     });
+    area.querySelector("#graphics-quality").value = this.settings.graphicsQuality ?? "medium";
+    area.querySelector("#render-distance").value = String(this.settings.renderDistance ?? this.getRenderRadius());
+    area.querySelectorAll("#touch-enabled,#touch-camera,#touch-movement,#touch-size,#touch-opacity,#graphics-quality,#render-distance").forEach((control) => {
+      control.addEventListener("change", () => {
+        if (control.id === "touch-enabled") this.touchControls.settings.enabled = control.checked;
+        if (control.id === "touch-camera") this.touchControls.settings.cameraSensitivity = Number(control.value);
+        if (control.id === "touch-movement") this.touchControls.settings.joystickSensitivity = Number(control.value);
+        if (control.id === "touch-size") this.touchControls.settings.buttonSize = Number(control.value);
+        if (control.id === "touch-opacity") this.touchControls.settings.buttonOpacity = Number(control.value);
+        if (control.id === "graphics-quality") this.settings.graphicsQuality = control.value;
+        if (control.id === "render-distance") this.settings.renderDistance = Number(control.value);
+        this.touchControls.saveSettings(this.touchControls.settings);
+        this.touchControls.mount(worldElement);
+        this.markDirty();
+        this.scheduleSave();
+      });
+    });
+    area.querySelector("#touch-reset").addEventListener("click", () => {
+      const reset = { enabled: true, joystickSensitivity: 1, cameraSensitivity: 0.0022, buttonSize: 64, buttonOpacity: 0.72 };
+      this.touchControls.saveSettings(reset);
+      this.touchControls.mount(worldElement);
+      this.renderSettings();
+      showToast("คืนค่าการควบคุมเริ่มต้นแล้ว");
+    });
   }
 
   resize() {
@@ -480,9 +616,13 @@ class Game {
     this.camera.aspect = innerWidth / innerHeight;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(innerWidth, innerHeight);
+    const quality = this.settings.graphicsQuality ?? "medium";
+    const pixelRatio = quality === "low" ? 0.75 : quality === "high" ? 1.7 : quality === "ultra" ? 2 : 1.25;
+    this.renderer.setPixelRatio(Math.min(devicePixelRatio, pixelRatio));
   }
 
   dispose() {
+    this.touchControls?.dispose();
     this.autosave?.stop();
     if (this.saveTimer) clearTimeout(this.saveTimer);
     cancelAnimationFrame(this.frame);

@@ -1,16 +1,19 @@
 import * as THREE from "three";
 import { chunkIdFor } from "../systems/SaveSystem.js";
 
-const SIZE = 32;
+const CHUNK_SIZE = 16;
+const INITIAL_RENDER_RADIUS = 2;
 const BLOCK_COLORS = {
   grass: "#638f4b",
   dirt: "#806044",
   stone: "#777d82",
   sand: "#c7b478",
+  water: "#4e91ad",
   snow: "#d8e5e9",
   oak_log: "#75502d",
   oak_planks: "#a77b48",
   leaves: "#47784b",
+  cactus: "#2f7a45",
 };
 
 export class VoxelWorld {
@@ -21,6 +24,8 @@ export class VoxelWorld {
     this.modifications = new Map();
     this.dirtyChunks = new Map();
     this.blockMeshes = [];
+    this.loadedChunks = new Map();
+    this.pendingChunks = new Set();
     this.blockGeometry = new THREE.BoxGeometry(1, 1, 1);
     this.blockMaterials = new Map();
     this.generate();
@@ -29,19 +34,107 @@ export class VoxelWorld {
   generate() {
     this.blocks.clear();
     this.modifications.clear();
-    const random = seededRandom(this.seed);
-    for (let x = -SIZE / 2; x < SIZE / 2; x += 1) {
-      for (let z = -SIZE / 2; z < SIZE / 2; z += 1) {
+    this.loadedChunks.clear();
+    for (let cx = -INITIAL_RENDER_RADIUS; cx <= INITIAL_RENDER_RADIUS; cx += 1) {
+      for (let cz = -INITIAL_RENDER_RADIUS; cz <= INITIAL_RENDER_RADIUS; cz += 1) this.generateChunk(cx, cz);
+    }
+    this.render();
+  }
+
+  generateChunk(cx, cz) {
+    const id = `${cx},${cz}`;
+    if (this.loadedChunks.has(id) || this.pendingChunks.has(id)) return false;
+    this.pendingChunks.add(id);
+    const random = seededRandom(this.seed ^ ((cx + 5000) * 73856093) ^ ((cz + 5000) * 19349663));
+    for (let localX = 0; localX < CHUNK_SIZE; localX += 1) {
+      for (let localZ = 0; localZ < CHUNK_SIZE; localZ += 1) {
+        const x = cx * CHUNK_SIZE + localX;
+        const z = cz * CHUNK_SIZE + localZ;
         const biome = biomeAt(this.seed, x, z);
-        const height = terrainHeight(this.seed, x, z);
-        const type = biome === "desert" ? "sand" : biome === "snow" ? "snow" : "grass";
-        this.blocks.set(key(x, height, z), { x, y: height, z, type });
-        if (type === "grass" && random() < 0.055 && Math.abs(x) > 2 && Math.abs(z) > 2) {
+        const height = terrainHeight(this.seed, x, z, biome);
+        if (height < -1) {
+          for (let y = -4; y <= -1; y += 1) this.blocks.set(key(x, y, z), { x, y, z, type: y < -2 ? "stone" : "sand" });
+          for (let y = 0; y <= -height - 1; y += 1) this.blocks.set(key(x, y, z), { x, y, z, type: "water" });
+          continue;
+        }
+        const surface = biome === "desert" ? "sand" : biome === "snow" || biome === "mountain" ? "snow" : "grass";
+        for (let y = -5; y <= height; y += 1) {
+          let type = y === height ? surface : y > height - 3 ? (surface === "snow" ? "dirt" : "dirt") : "stone";
+          if (biome === "mountain" && y === height && height > 4) type = "stone";
+          this.blocks.set(key(x, y, z), { x, y, z, type });
+        }
+        if (random() < 0.006 && (biome === "jungle" || biome === "forest" || biome === "plains")) {
           this.#generateTree(x, height + 1, z, random);
+        }
+        if (random() < 0.018 && (biome === "desert")) this.#generateCactus(x, height + 1, z, random);
+        if (random() < 0.012 && biome === "jungle") this.#generateVines(x, height + 1, z, random);
+      }
+    }
+    this.generateStructure(cx, cz, random);
+    for (const [blockId, type] of this.modifications) {
+      const [x, y, z] = blockId.split(",").map(Number);
+      if (Math.floor(x / CHUNK_SIZE) === cx && Math.floor(z / CHUNK_SIZE) === cz) {
+        if (type === "air") this.blocks.delete(blockId);
+        else this.blocks.set(blockId, { x, y, z, type });
+      }
+    }
+    this.loadedChunks.set(id, { cx, cz, generatedAt: Date.now() });
+    this.pendingChunks.delete(id);
+    return true;
+  }
+
+  generateStructure(cx, cz, random) {
+    if (random() > 0.018) return;
+    const x = cx * CHUNK_SIZE + 6 + Math.floor(random() * 5);
+    const z = cz * CHUNK_SIZE + 6 + Math.floor(random() * 5);
+    const height = terrainHeight(this.seed, x, z, biomeAt(this.seed, x, z));
+    if (biomeAt(this.seed, x, z) === "mountain" || height < 0) return;
+    for (let dx = -2; dx <= 2; dx += 1) {
+      for (let dz = -2; dz <= 2; dz += 1) {
+        this.blocks.set(key(x + dx, height + 1, z + dz), { x: x + dx, y: height + 1, z: z + dz, type: "oak_planks" });
+      }
+    }
+  }
+
+  #generateCactus(x, y, z, random) {
+    const height = 2 + Math.floor(random() * 3);
+    for (let offset = 0; offset < height; offset += 1) {
+      this.blocks.set(key(x, y + offset, z), { x, y: y + offset, z, type: "cactus" });
+    }
+  }
+
+  #generateVines(x, y, z, random) {
+    for (let offset = 0; offset < 3; offset += 1) {
+      this.blocks.set(key(x, y + offset, z), { x, y: y + offset, z, type: "leaves" });
+    }
+  }
+
+  streamAround(worldX, worldZ, radius = INITIAL_RENDER_RADIUS) {
+    const cx = Math.floor(worldX / CHUNK_SIZE);
+    const cz = Math.floor(worldZ / CHUNK_SIZE);
+    let generated = 0;
+    for (let dx = -radius; dx <= radius; dx += 1) {
+      for (let dz = -radius; dz <= radius; dz += 1) {
+        if (this.generateChunk(cx + dx, cz + dz)) generated += 1;
+      }
+    }
+    for (const [id, chunk] of this.loadedChunks) {
+      if (Math.max(Math.abs(chunk.cx - cx), Math.abs(chunk.cz - cz)) > radius + 1) this.unloadChunk(chunk.cx, chunk.cz);
+    }
+    if (generated > 0) this.render();
+  }
+
+  unloadChunk(cx, cz) {
+    const id = `${cx},${cz}`;
+    for (let x = cx * CHUNK_SIZE; x < (cx + 1) * CHUNK_SIZE; x += 1) {
+      for (let z = cz * CHUNK_SIZE; z < (cz + 1) * CHUNK_SIZE; z += 1) {
+        for (let y = -5; y < 20; y += 1) {
+          const blockId = key(x, y, z);
+          if (!this.modifications.has(blockId)) this.blocks.delete(blockId);
         }
       }
     }
-    this.render();
+    this.loadedChunks.delete(id);
   }
 
   #generateTree(x, y, z, random) {
@@ -161,7 +254,12 @@ export class VoxelWorld {
 }
 
 export function biomeAt(seed, x, z) {
-  const region = hash(seed, Math.floor(x / 12), Math.floor(z / 12));
+  const oceanNoise = hash(seed, Math.floor(x / 26), Math.floor(z / 26));
+  if (oceanNoise < 0.09) return "ocean";
+  const regional = hash(seed, Math.floor(x / 18), Math.floor(z / 18));
+  const blend = hash(seed, Math.floor(x / 7), Math.floor(z / 7));
+  const region = (regional * 0.72 + blend * 0.28);
+  if (terrainHeight(seed, x, z, "unknown") > 5) return "mountain";
   if (region < 0.12) return "desert";
   if (region < 0.25) return "snow";
   if (region < 0.38) return "mountain";
@@ -171,10 +269,17 @@ export function biomeAt(seed, x, z) {
   return "plains";
 }
 
-function terrainHeight(seed, x, z) {
-  const ridge = Math.sin((x + seed % 17) * 0.29) + Math.cos((z - seed % 13) * 0.24);
-  const noise = (hash(seed, x, z) - 0.5) * 0.5;
-  return Math.round(Math.max(-1, Math.min(3, ridge * 0.65 + noise)));
+function terrainHeight(seed, x, z, biome = "plains") {
+  const continental = Math.sin((x + seed % 19) * 0.075) * 2.2
+    + Math.cos((z - seed % 23) * 0.09) * 1.8;
+  const ridge = Math.sin((x + z + seed % 31) * 0.038) * 1.2
+    + (hash(seed, x, z) - 0.5) * 1.5;
+  let height = continental + ridge;
+  if (biome === "mountain") height += 4.5 + Math.abs(Math.sin(x * 0.09 + z * 0.06)) * 3;
+  if (biome === "desert") height *= 0.72;
+  if (biome === "swamp" || biome === "ocean") height -= 2.2;
+  if (biome === "snow") height += 0.8;
+  return Math.round(Math.max(-4, Math.min(10, height)));
 }
 
 function seededRandom(seed) {

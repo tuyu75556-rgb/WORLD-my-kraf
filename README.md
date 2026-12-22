@@ -23,6 +23,10 @@ Create a production build with `npm run build`. Run automated checks with `npm t
 - `Space`: jump
 - `Escape`: pause, save, or change weather settings
 
+## Touch controls
+
+On tablets and mobile devices, the HUD enables an analog movement joystick, camera drag area, jump, attack, interact, and shield controls. Touch settings are available in the pause menu and are stored in browser local storage.
+
 ## World persistence
 
 World metadata, player state, weather state, and versioned modified-chunk deltas are stored in IndexedDB. Saves are serialized, autosave every 60 seconds, and are also scheduled after block edits, movement checkpoints, weather changes, and when leaving a world. Previous snapshots and modified chunks are retained for recovery. A revision check prevents stale tabs from silently overwriting newer saves.
