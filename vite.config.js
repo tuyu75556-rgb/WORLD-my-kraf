@@ -1,0 +1,7 @@
+import { defineConfig } from "vite";
+
+export default defineConfig({
+  preview: {
+    allowedHosts: ["world-4nps.onrender.com"],
+  },
+});
