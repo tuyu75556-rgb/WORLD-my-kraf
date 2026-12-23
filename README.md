@@ -27,6 +27,12 @@ Create a production build with `npm run build`. Run automated checks with `npm t
 
 On tablets and mobile devices, the HUD enables an analog movement joystick, camera drag area, jump, attack, interact, and shield controls. Touch settings are available in the pause menu and are stored in browser local storage.
 
+The game viewport uses `touch-action: none`, double-tap suppression, safe-area-aware sizing, and a `viewport-fit=cover` viewport declaration to prevent browser page zoom and scrolling during play while leaving the menus operable.
+
+## Graphics
+
+The block renderer builds an original, deterministic procedural texture atlas in-browser with separate grass top/side, dirt, stone, sand, snow, bark, log-end, plank, leaves, cactus, and water tiles. Graphics presets adjust pixel ratio, shadow-map resolution, atlas resolution, render distance, and weather particle count. The sky shader blends day/night colors, cloud coverage and stars; the sun/moon, time-varying light, water texture motion, per-block ambient-occlusion shading, and block debris are rendered in-game. This remains a stylized voxel renderer; it does not yet have screen-space AO, physically simulated water, full greedy meshing, a complete ore catalog, or audio assets.
+
 ## World persistence
 
 World metadata, player state, weather state, and versioned modified-chunk deltas are stored in IndexedDB. Saves are serialized, autosave every 60 seconds, and are also scheduled after block edits, movement checkpoints, weather changes, and when leaving a world. Previous snapshots and modified chunks are retained for recovery. A revision check prevents stale tabs from silently overwriting newer saves.

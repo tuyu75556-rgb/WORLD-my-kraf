@@ -7,6 +7,8 @@ import { WeatherSystem, weatherChoicesFor } from "../src/systems/WeatherSystem.j
 import { VoxelWorld } from "../src/world/VoxelWorld.js";
 import { PlayerCombat } from "../src/controls/PlayerCombat.js";
 import { TouchControls } from "../src/controls/TouchControls.js";
+import { blockTextureNames } from "../src/graphics/BlockTextureAtlas.js";
+import { GRAPHICS_PRESETS } from "../src/graphics/GraphicsManager.js";
 
 test("save queue serializes operations and continues after a failed save", async () => {
   const queue = new SaveQueue();
@@ -119,4 +121,15 @@ test("world streaming loads nearby chunks and unloads distant chunks", () => {
   world.streamAround(-200, -200, 1);
   assert.ok(world.loadedChunks.size <= 9);
   world.dispose();
+});
+
+test("procedural texture atlas contains material-specific original tiles", () => {
+  const textures = blockTextureNames();
+  for (const name of ["grassTop", "grassSide", "dirt", "stone", "sand", "oakBark", "logEnd", "leaves", "water"]) {
+    assert.ok(textures.includes(name), `Missing texture tile: ${name}`);
+  }
+  assert.deepEqual(
+    [GRAPHICS_PRESETS.low.textureSize, GRAPHICS_PRESETS.medium.textureSize, GRAPHICS_PRESETS.high.textureSize, GRAPHICS_PRESETS.ultra.textureSize],
+    [32, 64, 128, 256],
+  );
 });

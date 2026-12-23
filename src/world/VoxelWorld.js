@@ -1,8 +1,10 @@
 import * as THREE from "three";
 import { chunkIdFor } from "../systems/SaveSystem.js";
+import { createBlockTextureAtlas } from "../graphics/BlockTextureAtlas.js";
 
 const CHUNK_SIZE = 16;
 const INITIAL_RENDER_RADIUS = 2;
+const ADJACENT_OFFSETS = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
 const BLOCK_COLORS = {
   grass: "#638f4b",
   dirt: "#806044",
@@ -17,7 +19,7 @@ const BLOCK_COLORS = {
 };
 
 export class VoxelWorld {
-  constructor(scene, seed) {
+  constructor(scene, seed, { textureSize = 128, anisotropy = 1, initialRenderRadius = INITIAL_RENDER_RADIUS } = {}) {
     this.scene = scene;
     this.seed = Number(seed) || 1;
     this.blocks = new Map();
@@ -28,15 +30,74 @@ export class VoxelWorld {
     this.pendingChunks = new Set();
     this.blockGeometry = new THREE.BoxGeometry(1, 1, 1);
     this.blockMaterials = new Map();
+    this.blockGeometries = new Map();
+    this.textureSize = textureSize;
+    this.anisotropy = anisotropy;
+    this.ambientOcclusion = true;
+    this.waterQuality = "high";
+    this.treeDensity = 1;
+    this.initialRenderRadius = Math.max(1, Math.min(4, initialRenderRadius));
+    this.#createTextures();
     this.generate();
+  }
+
+  #createTextures() {
+    this.textureAtlas = typeof document !== "undefined"
+      ? createBlockTextureAtlas(this.textureSize, this.anisotropy)
+      : null;
+    this.atlasMaterial = this.textureAtlas
+      ? new THREE.MeshStandardMaterial({ map: this.textureAtlas.texture, roughness: 0.87, metalness: 0.015 })
+      : null;
+  }
+
+  #disposeTextures() {
+    for (const geometry of this.blockGeometries.values()) {
+      if (geometry !== this.blockGeometry) geometry.dispose();
+    }
+    this.blockGeometries.clear();
+    const materials = new Set(this.blockMaterials.values());
+    for (const material of materials) material.dispose();
+    this.blockMaterials.clear();
+    this.textureAtlas?.texture.dispose();
+    this.textureAtlas?.waterTexture.dispose();
+    this.textureAtlas = null;
+    this.atlasMaterial = null;
+  }
+
+  setTextureQuality(textureSize, anisotropy = this.anisotropy) {
+    const size = Math.max(16, Math.min(256, Math.round(textureSize)));
+    if (size === this.textureSize && anisotropy === this.anisotropy) return;
+    this.textureSize = size;
+    this.anisotropy = Math.max(1, anisotropy);
+    this.#disposeTextures();
+    this.#createTextures();
+    this.render();
+  }
+
+  setAmbientOcclusion(enabled) {
+    if (this.ambientOcclusion === Boolean(enabled)) return;
+    this.ambientOcclusion = Boolean(enabled);
+    this.render();
+  }
+
+  setWaterQuality(quality) {
+    this.waterQuality = quality;
+    const material = this.blockMaterials.get("water");
+    if (!material) return;
+    material.opacity = quality === "low" ? 0.54 : quality === "ultra" ? 0.84 : 0.74;
+    material.roughness = quality === "low" ? 0.5 : quality === "ultra" ? 0.14 : 0.22;
+  }
+
+  setTreeDensity(density) {
+    this.treeDensity = Math.max(0.2, Math.min(2, Number(density) || 1));
   }
 
   generate() {
     this.blocks.clear();
     this.modifications.clear();
     this.loadedChunks.clear();
-    for (let cx = -INITIAL_RENDER_RADIUS; cx <= INITIAL_RENDER_RADIUS; cx += 1) {
-      for (let cz = -INITIAL_RENDER_RADIUS; cz <= INITIAL_RENDER_RADIUS; cz += 1) this.generateChunk(cx, cz);
+    for (let cx = -this.initialRenderRadius; cx <= this.initialRenderRadius; cx += 1) {
+      for (let cz = -this.initialRenderRadius; cz <= this.initialRenderRadius; cz += 1) this.generateChunk(cx, cz);
     }
     this.render();
   }
@@ -63,7 +124,7 @@ export class VoxelWorld {
           if (biome === "mountain" && y === height && height > 4) type = "stone";
           this.blocks.set(key(x, y, z), { x, y, z, type });
         }
-        if (random() < 0.006 && (biome === "jungle" || biome === "forest" || biome === "plains")) {
+        if (random() < 0.006 * this.treeDensity && (biome === "jungle" || biome === "forest" || biome === "plains")) {
           this.#generateTree(x, height + 1, z, random);
         }
         if (random() < 0.018 && (biome === "desert")) this.#generateCactus(x, height + 1, z, random);
@@ -193,6 +254,12 @@ export class VoxelWorld {
     }));
   }
 
+  update(deltaSeconds) {
+    if (this.textureAtlas) {
+      this.textureAtlas.waterTexture.offset.x = (this.textureAtlas.waterTexture.offset.x + deltaSeconds * 0.018) % 1;
+    }
+  }
+
   markChunksSaved(savedChunks) {
     for (const saved of savedChunks) {
       const current = this.dirtyChunks.get(saved.id);
@@ -203,7 +270,9 @@ export class VoxelWorld {
   }
 
   terrainAt(x, z) {
-    return terrainHeight(this.seed, Math.round(x), Math.round(z));
+    const bx = Math.round(x);
+    const bz = Math.round(z);
+    return terrainHeight(this.seed, bx, bz, biomeAt(this.seed, bx, bz));
   }
 
   biomeAt(x, z) {
@@ -218,17 +287,45 @@ export class VoxelWorld {
     this.blockMeshes = [];
     const groups = new Map();
     for (const block of this.blocks.values()) {
+      if (!this.#isVisible(block)) continue;
       if (!groups.has(block.type)) groups.set(block.type, []);
       groups.get(block.type).push(block);
     }
     const dummy = new THREE.Object3D();
+    const instanceColor = new THREE.Color();
     for (const [type, blocks] of groups) {
       let material = this.blockMaterials.get(type);
       if (!material) {
-        material = new THREE.MeshStandardMaterial({ color: BLOCK_COLORS[type] ?? "#ffffff", roughness: 0.92 });
+        if (this.atlasMaterial) {
+          material = type === "water"
+            ? new THREE.MeshStandardMaterial({
+              map: this.textureAtlas.waterTexture,
+              color: "#b6e8f4",
+              transparent: true,
+              opacity: 0.74,
+              depthWrite: false,
+              roughness: 0.22,
+              metalness: 0.08,
+            })
+            : this.atlasMaterial;
+        } else {
+          material = new THREE.MeshStandardMaterial({
+            color: BLOCK_COLORS[type] ?? "#ffffff",
+            roughness: type === "water" ? 0.22 : 0.92,
+            transparent: type === "water",
+            opacity: type === "water" ? 0.74 : 1,
+          });
+        }
         this.blockMaterials.set(type, material);
       }
-      const mesh = new THREE.InstancedMesh(this.blockGeometry, material, blocks.length);
+      let geometry = this.blockGeometries.get(type);
+      if (!geometry) {
+        geometry = this.textureAtlas
+          ? this.textureAtlas.createGeometry(type, this.blockGeometry)
+          : this.blockGeometry;
+        this.blockGeometries.set(type, geometry);
+      }
+      const mesh = new THREE.InstancedMesh(geometry, material, blocks.length);
       mesh.userData.blocks = blocks;
       mesh.userData.blockType = type;
       mesh.castShadow = type !== "leaves";
@@ -237,19 +334,40 @@ export class VoxelWorld {
         dummy.position.set(block.x, block.y, block.z);
         dummy.updateMatrix();
         mesh.setMatrixAt(index, dummy.matrix);
+        const adjacent = this.ambientOcclusion
+          ? ADJACENT_OFFSETS.reduce((count, [dx, dy, dz]) => count + Number(this.blocks.has(key(block.x + dx, block.y + dy, block.z + dz))), 0)
+          : 0;
+        const occlusion = Math.max(0.76, 1 - adjacent * 0.028);
+        const variation = (0.91 + hash(this.seed, block.x, block.z) * 0.16) * occlusion;
+        mesh.setColorAt(index, instanceColor.setScalar(variation));
       });
       mesh.instanceMatrix.needsUpdate = true;
+      if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
       mesh.computeBoundingSphere();
       this.scene.add(mesh);
       this.blockMeshes.push(mesh);
     }
   }
 
+  #isVisible(block) {
+    for (const [dx, dy, dz] of ADJACENT_OFFSETS) {
+      const neighbor = this.blocks.get(key(block.x + dx, block.y + dy, block.z + dz));
+      if (block.type === "water") {
+        if (!neighbor || neighbor.type !== "water") return true;
+      } else if (block.type === "leaves") {
+        if (!neighbor || neighbor.type !== "leaves") return true;
+      } else if (!neighbor || neighbor.type === "water" || neighbor.type === "leaves") {
+        return true;
+      }
+    }
+    return false;
+  }
+
   dispose() {
     for (const mesh of this.blockMeshes) this.scene.remove(mesh);
     this.blockGeometry.dispose();
-    for (const material of this.blockMaterials.values()) material.dispose();
-    this.blockMaterials.clear();
+    this.#disposeTextures();
+    this.blockGeometry.dispose();
   }
 }
 

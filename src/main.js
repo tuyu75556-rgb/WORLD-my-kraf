@@ -7,7 +7,21 @@ import { VoxelWorld } from "./world/VoxelWorld.js";
 import { renderWorldList } from "./ui/WorldManagementUI.js";
 import { TouchControls } from "./controls/TouchControls.js";
 import { PlayerCombat } from "./controls/PlayerCombat.js";
+import { GraphicsManager } from "./graphics/GraphicsManager.js";
+import { SkySystem } from "./graphics/SkySystem.js";
 import "./ui/styles.css";
+
+const BLOCK_DEBRIS_COLORS = {
+  grass: "#638f4b",
+  dirt: "#806044",
+  stone: "#777d82",
+  sand: "#c7b478",
+  snow: "#d8e5e9",
+  oak_log: "#75502d",
+  oak_planks: "#a77b48",
+  leaves: "#47784b",
+  cactus: "#2f7a45",
+};
 
 const worldElement = document.querySelector("#world");
 const menuElement = document.querySelector("#menu");
@@ -131,6 +145,13 @@ class Game {
       ...snapshot.configuration?.weatherSettings,
       graphicsQuality: snapshot.configuration?.graphicsQuality ?? "medium",
       renderDistance: snapshot.configuration?.renderDistance,
+      textureSize: snapshot.configuration?.textureSize,
+      shadowsEnabled: snapshot.configuration?.shadowsEnabled ?? true,
+      ambientOcclusion: snapshot.configuration?.ambientOcclusion ?? true,
+      waterQuality: snapshot.configuration?.waterQuality ?? "high",
+      cloudQuality: snapshot.configuration?.cloudQuality ?? 1,
+      particleDensity: snapshot.configuration?.particleDensity ?? 1,
+      treeDensity: snapshot.configuration?.treeDensity ?? 1,
     };
     this.velocityY = 0;
     this.keys = new Set();
@@ -141,7 +162,7 @@ class Game {
     this.yaw = this.player.rotation?.[0] ?? 0;
     this.pitch = this.player.rotation?.[1] ?? 0;
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 1.7));
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.setSize(innerWidth, innerHeight);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFShadowMap;
@@ -150,12 +171,33 @@ class Game {
 
     this.ambientLight = new THREE.HemisphereLight(0xcce7ff, 0x514b37, 1.2);
     this.scene.add(this.ambientLight);
+    this.moonLight = new THREE.DirectionalLight(0x829bd2, 0.18);
+    this.scene.add(this.moonLight);
     this.sun = new THREE.DirectionalLight(0xffedc4, 2.2);
     this.sun.position.set(-15, 30, 12);
     this.sun.castShadow = true;
-    this.sun.shadow.mapSize.set(1024, 1024);
+    this.sun.shadow.camera.left = -38;
+    this.sun.shadow.camera.right = 38;
+    this.sun.shadow.camera.top = 38;
+    this.sun.shadow.camera.bottom = -38;
+    this.sun.shadow.bias = -0.0002;
+    this.sun.target.position.set(...this.player.position);
+    this.scene.add(this.sun.target);
+    this.graphics = new GraphicsManager(this.renderer, this.sun, {
+      quality: this.settings.graphicsQuality,
+      shadows: this.settings.shadowsEnabled !== false,
+      textureSize: this.settings.textureSize,
+      renderDistance: this.settings.renderDistance,
+    });
     this.scene.add(this.sun);
-    this.world = new VoxelWorld(this.scene, snapshot.seed);
+    const anisotropy = this.renderer.capabilities.getMaxAnisotropy();
+    this.world = new VoxelWorld(this.scene, snapshot.seed, {
+      textureSize: this.settings.textureSize ?? this.graphics.getTextureSize(),
+      anisotropy,
+      initialRenderRadius: this.getRenderRadius(),
+    });
+    this.world.setAmbientOcclusion(this.settings.ambientOcclusion !== false);
+    this.world.setTreeDensity(this.settings.treeDensity ?? 1);
     this.world.restoreChunks(savedChunks);
     this.world.streamAround(this.player.position[0], this.player.position[2], this.getRenderRadius());
     this.touchMove = { x: 0, y: 0 };
@@ -172,19 +214,35 @@ class Game {
     this.combat = new PlayerCombat();
     this.weather = new WeatherSystem(snapshot.weather);
     this.weather.setBiome(this.world.biomeAt(this.player.position[0], this.player.position[2]));
+    this.sky = new SkySystem(this.scene);
     this.camera.position.set(...this.player.position);
     this.camera.rotation.set(this.pitch, this.yaw, 0);
     this.scene.fog = new THREE.FogExp2(0x87b8dc, 0.0015);
+    this.fogDayColor = new THREE.Color(0xb9c6cc);
+    this.fogNightColor = new THREE.Color(0x111a31);
+    this.world.setWaterQuality(this.settings.waterQuality);
     this.raycaster = new THREE.Raycaster();
     this.raycaster.far = 6;
     this.pointer = new THREE.Vector2(0, 0);
-    this.particleCount = 700;
+    this.particleCount = 900;
+    this.activeParticleCount = Math.min(
+      this.particleCount,
+      Math.round(this.graphics.getParticleCount() * this.settings.particleDensity),
+    );
     this.particlePositions = new Float32Array(this.particleCount * 3);
     this.particleGeometry = new THREE.BufferGeometry();
     this.particleGeometry.setAttribute("position", new THREE.BufferAttribute(this.particlePositions, 3));
     this.particleMaterial = new THREE.PointsMaterial({ color: "#e7f3ff", size: 0.075, transparent: true, opacity: 0.72, depthWrite: false });
     this.particles = new THREE.Points(this.particleGeometry, this.particleMaterial);
     this.scene.add(this.particles);
+    this.debris = [];
+    this.debrisCursor = 0;
+    this.debrisGeometry = new THREE.BufferGeometry();
+    this.debrisPositions = new Float32Array(120 * 3);
+    this.debrisGeometry.setAttribute("position", new THREE.BufferAttribute(this.debrisPositions, 3).setUsage(THREE.DynamicDrawUsage));
+    this.debrisMaterial = new THREE.PointsMaterial({ color: "#e7c99b", size: 0.095, transparent: true, opacity: 0.9, depthWrite: false });
+    this.debrisPoints = new THREE.Points(this.debrisGeometry, this.debrisMaterial);
+    this.scene.add(this.debrisPoints);
     this.snowOverlay = new THREE.Mesh(
       new THREE.PlaneGeometry(34, 34),
       new THREE.MeshBasicMaterial({ color: "#e8f1f5", transparent: true, opacity: 0, depthWrite: false }),
@@ -216,10 +274,29 @@ class Game {
     this.onContextMenu = (event) => event.preventDefault();
     this.renderer.domElement.addEventListener("mousedown", this.onMouseDown);
     this.renderer.domElement.addEventListener("contextmenu", this.onContextMenu);
+    this.onCanvasPointerDown = (event) => {
+      if (event.pointerType === "touch") event.preventDefault();
+    };
+    this.onGameTouchEnd = (event) => {
+      if (!event.target.closest("canvas, .touch-controls")) return;
+      const now = performance.now();
+      if (now - (this.lastTouchEnd ?? 0) < 350) event.preventDefault();
+      this.lastTouchEnd = now;
+    };
+    this.renderer.domElement.addEventListener("pointerdown", this.onCanvasPointerDown, { passive: false });
+    worldElement.addEventListener("touchend", this.onGameTouchEnd, { passive: false });
     document.addEventListener("pointerlockchange", this.onPointerLock);
     document.addEventListener("mousemove", this.onMouseMove);
     document.addEventListener("keydown", this.onKeyDown);
     document.addEventListener("keyup", this.onKeyUp);
+    this.onHotbarClick = (event) => {
+      const slot = event.target.closest(".slot[data-item]");
+      if (!slot) return;
+      this.selectedItem = slot.dataset.item;
+      this.markDirty();
+      this.renderHud();
+    };
+    hudElement.addEventListener("click", this.onHotbarClick);
     this.autosave = new AutoSaveManager({
       save: () => this.saveNow(),
       onError: () => showToast("เกิดข้อผิดพลาดในการบันทึกโลก"),
@@ -255,6 +332,7 @@ class Game {
       this.playtime += delta;
       this.worldTime = (this.worldTime + delta * 60) % 86400;
       this.move(delta);
+      this.world.update(delta);
       this.updateWeather(delta);
       this.renderHud();
     }
@@ -302,6 +380,7 @@ class Game {
     const block = hit.object.userData.blocks[hit.instanceId];
     if (button === 0) {
       if (block.y <= this.world.terrainAt(block.x, block.z) - 1) return;
+      this.spawnBlockDebris(block, BLOCK_DEBRIS_COLORS[block.type]);
       this.world.changeBlock(block.x, block.y, block.z, "air");
       this.inventory[block.type] = (this.inventory[block.type] ?? 0) + 1;
       this.markDirty();
@@ -329,7 +408,7 @@ class Game {
     const quality = this.settings.graphicsQuality ?? "medium";
     if (Number.isFinite(this.settings.renderDistance)) return this.settings.renderDistance;
     const base = matchMedia("(pointer: coarse)").matches ? 2 : 3;
-    return quality === "low" ? 1 : quality === "high" ? base + 1 : base;
+    return quality === "low" ? 1 : quality === "high" || quality === "ultra" ? base + 1 : base;
   }
 
   handleTouchAction(action, held) {
@@ -368,6 +447,7 @@ class Game {
       return;
     }
     if (["oak_log", "leaves", "stone", "dirt", "grass"].includes(block.type)) {
+      this.spawnBlockDebris(block, BLOCK_DEBRIS_COLORS[block.type]);
       this.world.changeBlock(block.x, block.y, block.z, "air");
       this.inventory[block.type] = (this.inventory[block.type] ?? 0) + 1;
       this.markDirty();
@@ -388,6 +468,7 @@ class Game {
     const block = hit.object.userData.blocks[hit.instanceId];
     if (["oak_log", "oak_planks", "oak_leaves"].includes(block.type) || block.type === "leaves") {
       showToast("เก็บวัสดุใกล้ตัว");
+      this.spawnBlockDebris(block, BLOCK_DEBRIS_COLORS[block.type]);
       this.inventory[block.type] = (this.inventory[block.type] ?? 0) + 1;
       this.world.changeBlock(block.x, block.y, block.z, "air");
       this.markDirty();
@@ -412,13 +493,35 @@ class Game {
     const transition = this.weather.state.transition;
     const targetColor = new THREE.Color(visual.color);
     const previousColor = new THREE.Color(WEATHER[this.weather.state.from].color);
-    this.scene.background = previousColor.lerp(targetColor, transition);
-    const targetFog = this.settings.fogEnabled ? visual.fog : 0.0015;
+    const atmosphereColor = previousColor.lerp(targetColor, transition);
+    const targetFog = this.settings.fogEnabled ? visual.fog : 0;
     this.scene.fog.density += (targetFog - this.scene.fog.density) * Math.min(1, delta * 0.4);
     const dayPhase = (this.worldTime % 86400) / 86400;
     const daylight = Math.max(0.16, Math.sin(dayPhase * Math.PI * 2 - Math.PI / 2) * 0.5 + 0.5);
+    const solarAngle = dayPhase * Math.PI * 2 - Math.PI / 2;
+    const solarX = Math.cos(solarAngle);
+    const solarY = Math.sin(solarAngle);
+    this.sun.position.set(
+      this.player.position[0] + solarX * 42,
+      this.player.position[1] + Math.max(4, solarY * 48),
+      this.player.position[2] + 20,
+    );
+    this.sun.target.position.set(...this.player.position);
+    this.moonLight.position.set(
+      this.player.position[0] - solarX * 34,
+      this.player.position[1] + Math.max(8, -solarY * 30),
+      this.player.position[2] - 16,
+    );
+    this.moonLight.intensity = (1 - daylight) * 0.24;
     this.sun.intensity = daylight * (1.8 - visual.cloud * 1.1) + this.weather.state.flash * 2;
-    this.ambientLight.intensity = 0.3 + daylight * (0.9 - visual.cloud * 0.35);
+    this.sun.color.setRGB(
+      1,
+      0.72 + daylight * 0.22,
+      0.48 + daylight * 0.48,
+    );
+    this.ambientLight.intensity = 0.18 + daylight * (1.02 - visual.cloud * 0.4);
+    this.sky.update(this.camera, delta, daylight, visual.cloud * (this.settings.cloudQuality ?? 1), dayPhase);
+    this.scene.fog.color.copy(atmosphereColor).lerp(this.fogNightColor, 1 - daylight).lerp(this.fogDayColor, daylight);
     const particleRate = this.settings.weatherQuality === "off" ? 0 : this.settings.weatherQuality === "low" ? 0.35 : 1;
     const precipitation = this.settings.weatherEnabled ? Math.max(
       visual.rain * this.settings.rainDensity,
@@ -426,7 +529,7 @@ class Game {
     ) * particleRate : 0;
     const positions = this.particleGeometry.attributes.position.array;
     const wind = this.settings.windEnabled ? this.weather.state.wind : 0;
-    for (let index = 0; index < this.particleCount; index += 1) {
+    for (let index = 0; index < this.activeParticleCount; index += 1) {
       const offset = index * 3;
       positions[offset + 1] -= delta * (visual.snow ? 3 : 18) * precipitation;
       positions[offset] += delta * wind * 2;
@@ -437,12 +540,57 @@ class Game {
       }
       if (precipitation === 0) positions[offset + 1] = this.camera.position.y + 200;
     }
+    for (let index = this.activeParticleCount; index < this.particleCount; index += 1) {
+      positions[index * 3 + 1] = this.camera.position.y + 200;
+    }
     this.particleGeometry.attributes.position.needsUpdate = true;
     this.particleMaterial.size = visual.snow ? 0.12 : 0.05;
     this.particleMaterial.opacity = precipitation > 0 ? Math.min(0.78, precipitation * 0.8) : 0;
     this.particleMaterial.color.set(visual.snow ? "#f5fbff" : "#b6d8ee");
     this.snowOverlay.position.set(this.player.position[0], this.world.terrainAt(this.player.position[0], this.player.position[2]) + 0.06 + this.weather.state.snowDepth * 0.02, this.player.position[2]);
     this.snowOverlay.material.opacity = Math.min(0.68, this.weather.state.snowDepth * 0.12);
+    this.updateDebris(delta);
+  }
+
+  spawnBlockDebris(block, color) {
+    const palette = new THREE.Color(color ?? "#93836f");
+    for (let index = 0; index < 12; index += 1) {
+      const slot = this.debrisCursor % 120;
+      const particle = this.debris[slot] ?? {};
+      Object.assign(particle, {
+        x: block.x + (Math.random() - 0.5) * 0.8,
+        y: block.y + (Math.random() - 0.5) * 0.8,
+        z: block.z + (Math.random() - 0.5) * 0.8,
+        vx: (Math.random() - 0.5) * 2.5,
+        vy: 0.8 + Math.random() * 2.2,
+        vz: (Math.random() - 0.5) * 2.5,
+        life: 0.35 + Math.random() * 0.5,
+        color: palette.clone().multiplyScalar(0.78 + Math.random() * 0.4),
+      });
+      this.debris[slot] = particle;
+      this.debrisCursor += 1;
+    }
+    this.updateDebris(0);
+  }
+
+  updateDebris(delta) {
+    let visible = 0;
+    for (const particle of this.debris) {
+      particle.life -= delta;
+      if (particle.life <= 0) continue;
+      particle.vy -= delta * 7.5;
+      particle.x += particle.vx * delta;
+      particle.y += particle.vy * delta;
+      particle.z += particle.vz * delta;
+      const offset = visible * 3;
+      this.debrisPositions[offset] = particle.x;
+      this.debrisPositions[offset + 1] = particle.y;
+      this.debrisPositions[offset + 2] = particle.z;
+      visible += 1;
+    }
+    this.debrisGeometry.setDrawRange(0, visible);
+    this.debrisGeometry.attributes.position.needsUpdate = true;
+    this.debrisMaterial.opacity = visible ? 0.82 : 0;
   }
 
   createSnapshot() {
@@ -461,6 +609,13 @@ class Game {
       controlSettings: { ...this.touchControls.settings },
       graphicsQuality: this.settings.graphicsQuality ?? "medium",
       renderDistance: this.settings.renderDistance ?? this.getRenderRadius(),
+      textureSize: this.graphics.getTextureSize(),
+      shadowsEnabled: this.settings.shadowsEnabled,
+      ambientOcclusion: this.settings.ambientOcclusion,
+      waterQuality: this.settings.waterQuality,
+      cloudQuality: this.settings.cloudQuality,
+      particleDensity: this.settings.particleDensity,
+      treeDensity: this.settings.treeDensity,
     };
     this.worldData.totalPlaytime = this.playtime;
     this.worldData.generatedChunks = [...this.world.loadedChunks.keys()];
@@ -493,8 +648,8 @@ class Game {
     if (!this.hudElement || !this.weather) return;
     const biome = this.world.biomeAt(this.player.position[0], this.player.position[2]);
     const biomeNames = { plains: "ที่ราบ", forest: "ป่า", mountain: "ภูเขา", desert: "ทะเลทราย", snow: "เขตหิมะ", jungle: "ป่าดิบชื้น", swamp: "หนองน้ำ" };
-    const slots = this.hotbar.map((item, index) => `
-      <div class="slot ${item === this.selectedItem ? "active" : ""}">${item}<small>${this.inventory[item] ?? 0}</small></div>`).join("");
+    const slots = this.hotbar.map((item) => `
+      <button type="button" class="slot ${item === this.selectedItem ? "active" : ""}" data-item="${escapeHtml(item)}" aria-label="เลือก ${escapeHtml(item)}">${escapeHtml(item)}<small>${this.inventory[item] ?? 0}</small></button>`).join("");
     this.hudElement.innerHTML = `
       <div class="hud-top"><strong>${escapeHtml(this.worldData.name)}</strong>
         <span>หัวใจ 20 · หิว 20 · เกราะ 0 · ${biomeNames[biome]} · ${this.weather.visual.label} · วันที่ ${Math.floor(this.worldTime / 86400) + 1}</span></div>
@@ -505,6 +660,7 @@ class Game {
   openPause() {
     if (this.paused) return;
     this.paused = true;
+    document.body.classList.add("game-paused");
     this.keys.clear();
     pauseElement.innerHTML = `
       <div class="panel pause-panel"><h2>หยุดเกม</h2>
@@ -520,6 +676,7 @@ class Game {
     pauseElement.querySelector("#resume-game").addEventListener("click", () => {
       pauseElement.classList.add("hidden");
       this.paused = false;
+      document.body.classList.remove("game-paused");
       this.renderer.domElement.requestPointerLock?.();
     });
     pauseElement.querySelector("#save-world").addEventListener("click", async () => {
@@ -536,6 +693,7 @@ class Game {
         await this.saveNow();
         document.exitPointerLock?.();
         this.dispose();
+        document.body.classList.remove("game-paused");
         pauseElement.classList.add("hidden");
         hudElement.classList.add("hidden");
         await renderMainMenu();
@@ -563,7 +721,14 @@ class Game {
           <label>ขนาดปุ่ม<input type="range" id="touch-size" min="48" max="88" step="4" value="${this.touchControls.settings.buttonSize}"></label>
           <label>ความโปร่งใสปุ่ม<input type="range" id="touch-opacity" min="0.35" max="1" step="0.05" value="${this.touchControls.settings.buttonOpacity}"></label>
           <label>คุณภาพกราฟิก<select id="graphics-quality"><option value="low">ต่ำ</option><option value="medium">ปานกลาง</option><option value="high">สูง</option><option value="ultra">สุดยอด</option></select></label>
-          <label>ระยะการมองเห็น<select id="render-distance"><option value="1">ใกล้</option><option value="2">ปานกลาง</option><option value="3">ไกล</option></select></label>
+          <label>ระยะการมองเห็น<select id="render-distance"><option value="1">ใกล้</option><option value="2">ปานกลาง</option><option value="3">ไกล</option><option value="4">สูงสุด</option></select></label>
+          <label>ความละเอียดพื้นผิว<select id="texture-size"><option value="32">ต่ำ 32</option><option value="64">ปานกลาง 64</option><option value="128">สูง 128</option><option value="256">สุดยอด 256</option></select></label>
+          <label class="checkbox-row">เงา<input type="checkbox" id="shadows-enabled" ${this.settings.shadowsEnabled ? "checked" : ""}></label>
+          <label class="checkbox-row">Ambient Occlusion<input type="checkbox" id="ao-enabled" ${this.settings.ambientOcclusion ? "checked" : ""}></label>
+          <label>คุณภาพน้ำ<select id="water-quality"><option value="low">ต่ำ</option><option value="medium">ปานกลาง</option><option value="high">สูง</option><option value="ultra">สุดยอด</option></select></label>
+          <label>คุณภาพเมฆ<select id="cloud-quality"><option value="0">ปิด</option><option value="0.5">ต่ำ</option><option value="1">สูง</option></select></label>
+          <label>ความหนาแน่นอนุภาค<input type="range" id="particle-density" min="0.2" max="1.5" step="0.1" value="${this.settings.particleDensity}"></label>
+          <label>ความหนาแน่นต้นไม้<input type="range" id="tree-density" min="0.2" max="2" step="0.1" value="${this.settings.treeDensity}"></label>
           <button type="button" id="touch-reset" class="secondary">คืนค่าการควบคุมเริ่มต้น</button>
         </div>
       </div>`;
@@ -587,7 +752,10 @@ class Game {
     });
     area.querySelector("#graphics-quality").value = this.settings.graphicsQuality ?? "medium";
     area.querySelector("#render-distance").value = String(this.settings.renderDistance ?? this.getRenderRadius());
-    area.querySelectorAll("#touch-enabled,#touch-camera,#touch-movement,#touch-size,#touch-opacity,#graphics-quality,#render-distance").forEach((control) => {
+    area.querySelector("#texture-size").value = String(this.settings.textureSize ?? this.graphics.getTextureSize());
+    area.querySelector("#water-quality").value = this.settings.waterQuality;
+    area.querySelector("#cloud-quality").value = String(this.settings.cloudQuality);
+    area.querySelectorAll("#touch-enabled,#touch-camera,#touch-movement,#touch-size,#touch-opacity,#graphics-quality,#render-distance,#texture-size,#shadows-enabled,#ao-enabled,#water-quality,#cloud-quality,#particle-density,#tree-density").forEach((control) => {
       control.addEventListener("change", () => {
         if (control.id === "touch-enabled") this.touchControls.settings.enabled = control.checked;
         if (control.id === "touch-camera") this.touchControls.settings.cameraSensitivity = Number(control.value);
@@ -596,6 +764,28 @@ class Game {
         if (control.id === "touch-opacity") this.touchControls.settings.buttonOpacity = Number(control.value);
         if (control.id === "graphics-quality") this.settings.graphicsQuality = control.value;
         if (control.id === "render-distance") this.settings.renderDistance = Number(control.value);
+        if (control.id === "texture-size") this.settings.textureSize = Number(control.value);
+        if (control.id === "shadows-enabled") this.settings.shadowsEnabled = control.checked;
+        if (control.id === "ao-enabled") this.settings.ambientOcclusion = control.checked;
+        if (control.id === "water-quality") this.settings.waterQuality = control.value;
+        if (control.id === "cloud-quality") this.settings.cloudQuality = Number(control.value);
+        if (control.id === "particle-density") this.settings.particleDensity = Number(control.value);
+        if (control.id === "tree-density") this.settings.treeDensity = Number(control.value);
+        this.graphics.update({
+          quality: this.settings.graphicsQuality,
+          renderDistance: this.settings.renderDistance,
+          textureSize: this.settings.textureSize,
+          shadows: this.settings.shadowsEnabled,
+        });
+        this.world.setTextureQuality(this.graphics.getTextureSize(), this.renderer.capabilities.getMaxAnisotropy());
+        this.world.setAmbientOcclusion(this.settings.ambientOcclusion);
+        this.world.setWaterQuality(this.settings.waterQuality);
+        this.world.setTreeDensity(this.settings.treeDensity);
+        this.activeParticleCount = Math.min(
+          this.particleCount,
+          Math.round(this.graphics.getParticleCount() * this.settings.particleDensity),
+        );
+        this.renderer.setSize(innerWidth, innerHeight);
         this.touchControls.saveSettings(this.touchControls.settings);
         this.touchControls.mount(worldElement);
         this.markDirty();
@@ -616,9 +806,6 @@ class Game {
     this.camera.aspect = innerWidth / innerHeight;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(innerWidth, innerHeight);
-    const quality = this.settings.graphicsQuality ?? "medium";
-    const pixelRatio = quality === "low" ? 0.75 : quality === "high" ? 1.7 : quality === "ultra" ? 2 : 1.25;
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, pixelRatio));
   }
 
   dispose() {
@@ -633,10 +820,13 @@ class Game {
     document.removeEventListener("keydown", this.onKeyDown);
     document.removeEventListener("keyup", this.onKeyUp);
     this.world?.dispose();
+    this.sky?.dispose();
     this.particleGeometry?.dispose();
     this.particleMaterial?.dispose();
     this.snowOverlay?.geometry.dispose();
     this.snowOverlay?.material.dispose();
+    this.moonLight?.dispose();
+    this.sun?.shadow.map?.dispose();
     this.renderer?.dispose();
     this.worldData = null;
   }
